@@ -52,6 +52,11 @@ on:
         type: string
         required: false
         default: ''
+      lanes_json:
+        description: 'JSON array of {"setup","suite","pattern"} lane filters produced by the record-missing triage. When non-empty it overrides providers/pattern: only the listed (setup, suite) matrix lanes run, each narrowed to its lane pattern ("" = whole suite).'
+        type: string
+        required: false
+        default: ''
       commit_mode:
         description: 'How to land recordings: pr (commit to PR branch), branch (open a new PR against the dispatched branch), none (artifacts only). Leave blank to auto-select.'
         type: string
@@ -89,6 +94,21 @@ jobs:
       providers_to_run: ${{ steps.compute.outputs.providers_to_run }}
       commit_mode: ${{ steps.compute.outputs.commit_mode }}
     steps:
+      # suites.py (the source of the secret-free setup list) must come from the
+      # BASE repo: on a pull_request event the default checkout would be the PR
+      # merge ref, so fork-controlled code could never influence what is
+      # recorded.
+      - name: Checkout base repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+          fetch-depth: 1
+
+      # The derivation below runs uv; the runner image does not ship it.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
       - name: Compute PR metadata
         id: compute
         env:
@@ -152,17 +172,23 @@ jobs:
           fi
 
           # Determine which providers to run
-          # Security: For pull_request, only run secret-free providers (ollama variants,
-          # llama-cpp-server, vllm, sglang and text-embeddings-inference, which record against
-          # locally-started servers)
+          # Security: For pull_request, only run secret-free providers (recorded against
+          # locally-started servers or a keyless backend). The secret-free set is derived
+          # from the Setup.secret_free flags in tests/integration/suites.py — the single
+          # source of truth, also used by scripts/recording_triage.py.
           # Manual workflow_dispatch uses input providers (defaults to API providers)
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             PROVIDERS="$INPUT_PROVIDERS"
           else
-            # Auto-trigger on PR: only secret-free providers (no secrets exposed to any PR).
-            # web-search-placeholder is keyless (the Tavily key is scoped to the
-            # web-search-tavily lane, which stays dispatch-only), so it runs here too.
-            PROVIDERS="ollama,ollama-systemone,llama-cpp-server,llama-cpp-server-systemone,vllm,vllm-systemone,sglang,sglang-systemone,text-embeddings-inference,web-search-placeholder"
+            # --no-project: this step only reads suites.py, so use a throwaway
+            # env with just pydantic (Setup is a BaseModel) instead of syncing
+            # the project.
+            # getattr default False: the base checkout above may predate the
+            # secret_free flag (the flag ships with the first PR using this
+            # derivation); an empty set is a clean no-op — every lane's
+            # should-run check skips and the run completes green.
+            PROVIDERS=$(uv run --no-project --with pydantic python -c 'from tests.integration.suites import SETUP_DEFINITIONS; print(",".join(sorted(k for k, v in SETUP_DEFINITIONS.items() if getattr(v, "secret_free", False))))')
+            echo "Secret-free setups from suites.py: ${PROVIDERS}"
           fi
 
           {
@@ -369,16 +395,33 @@ jobs:
         id: should_run
         env:
           PROVIDERS_TO_RUN: ${{ needs.compute-pr-info.outputs.providers_to_run }}
+          LANES_JSON: ${{ inputs.lanes_json }}
           CURRENT_PROVIDER: ${{ matrix.provider.setup }}
+          CURRENT_SUITE: ${{ matrix.provider.suite }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           # Trim whitespace and normalize to comma-separated list
           PROVIDERS=$(echo "$PROVIDERS_TO_RUN" | tr -d ' ')
           CURRENT="$CURRENT_PROVIDER"
 
+          # Triage dispatches carry a per-lane filter list (setup, suite,
+          # pattern). When present it is the only lane selection; providers is
+          # still sent alongside (for reporting and the sglang CPU gate below)
+          # but does not select lanes.
+          LANES_IN_LIST=0
+          if [ -n "${LANES_JSON:-}" ] && [ "${LANES_JSON:-[]}" != "[]" ]; then
+            if ! echo "${LANES_JSON}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+              echo "::error::Failed to parse lanes_json: not valid JSON; aborting."
+              exit 1
+            fi
+            if echo "${LANES_JSON}" | jq -e --arg s "$CURRENT" '[.[] | select(.setup == $s)] | length > 0' >/dev/null 2>&1; then
+              LANES_IN_LIST=1
+            fi
+          fi
+
           CPU_FEATURE=amx_tile
 
-          if [[ ",$PROVIDERS," == *",$CURRENT,"* && "$CURRENT" == sglang* ]] && ! grep -qw "$CPU_FEATURE" /proc/cpuinfo; then
+          if [[ ( ",$PROVIDERS," == *",$CURRENT,"* || "$LANES_IN_LIST" == "1" ) && "$CURRENT" == sglang* ]] && ! grep -qw "$CPU_FEATURE" /proc/cpuinfo; then
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "SGLang recording skipped for $CURRENT: this runner lacks $CPU_FEATURE. Re-run this job to request a supported runner. No recordings were produced." >> "$GITHUB_STEP_SUMMARY"
             if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
@@ -386,6 +429,32 @@ jobs:
               exit 1
             fi
             echo "::warning::Skipping $CURRENT recording because this runner lacks $CPU_FEATURE. Re-run this job to request another runner."
+            exit 0
+          fi
+
+          if [ "$LANES_IN_LIST" == "1" ]; then
+            # Match the exact (setup, suite) lane and take its per-lane
+            # pattern. Tab-separated count/pattern line: read(1) splits on the
+            # tab, the remainder (patterns contain " or ") stays intact.
+            MATCH_LINE=$(echo "${LANES_JSON}" | jq -r --arg s "$CURRENT" --arg su "$CURRENT_SUITE" \
+              '[.[] | select(.setup == $s and .suite == $su)] | "\(length)\t\(.[0].pattern // "")"')
+            LANE_COUNT="${MATCH_LINE%%$'\t'*}"
+            LANE_PATTERN="${MATCH_LINE#*$'\t'}"
+            if [ "$LANE_COUNT" == "0" ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "Skipping $CURRENT/$CURRENT_SUITE: not in the triage lane list"
+              exit 0
+            fi
+            # Patterns come from the triage script's test-name grammar only;
+            # re-validate the charset here so a malformed dispatch input can
+            # never reach pytest unvalidated (last line of defense).
+            if [ -n "$LANE_PATTERN" ] && ! echo "$LANE_PATTERN" | grep -Eq '^[A-Za-z0-9_]+( or [A-Za-z0-9_]+)*$'; then
+              echo "::error::Failed to validate the lane pattern for $CURRENT/$CURRENT_SUITE; aborting the lane."
+              exit 1
+            fi
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "lane_pattern=$LANE_PATTERN" >> "$GITHUB_OUTPUT"
+            echo "Recording lane $CURRENT/$CURRENT_SUITE with pattern: ${LANE_PATTERN:-<whole suite>}"
             exit 0
           fi
 
@@ -523,7 +592,9 @@ jobs:
           inference-mode: ${{ inputs.inference_mode || 'record-if-missing' }}
           suite: ${{ inputs.suite || matrix.provider.suite }}
           subdirs: ${{ inputs.subdirs || '' }}
-          pattern: ${{ inputs.pattern || '' }}
+          # Triage dispatches: per-lane pattern from the matched lane entry
+          # ("" = whole suite). Legacy dispatches: the global pattern input.
+          pattern: ${{ inputs.lanes_json != '' && steps.should_run.outputs.lane_pattern || inputs.pattern || '' }}
           # Don't commit here - upload as artifacts instead
           skip-commit: 'true'
 
