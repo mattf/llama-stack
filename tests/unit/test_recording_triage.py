@@ -335,3 +335,71 @@ def test_pattern_cap_constants_are_bounded():
     # oversized command line; both must stay finite and generous.
     assert 0 < MAX_PATTERN_TESTS <= 1000
     assert 0 < MAX_PATTERN_CHARS <= 100_000
+
+
+def test_fetch_failed_jobs_returns_job_ids_not_urls(monkeypatch):
+    # The jobs API has no logs_url field (verified empirically 2026-12-26);
+    # fetch_failed_jobs must return job ids, and only for failed jobs.
+    import json
+
+    from recording_triage import fetch_failed_jobs
+
+    canned = json.dumps(
+        {
+            "jobs": [
+                {"name": "job-a", "id": 42, "conclusion": "failure"},
+                {"name": "job-b", "id": 43, "conclusion": "success"},
+                {"name": "job-c", "id": 44, "conclusion": "cancelled"},
+            ]
+        }
+    )
+    seen: list[str] = []
+
+    def fake_fetch(url: str, token: str) -> str:
+        seen.append(url)
+        return canned
+
+    monkeypatch.setattr("recording_triage._fetch", fake_fetch)
+    jobs = fetch_failed_jobs("o/r", "123", "tok")
+    assert jobs == [("job-a", "42")]
+    assert seen == ["https://api.github.com/repos/o/r/actions/runs/123/jobs?per_page=100"]
+
+
+def test_fetch_job_logs_does_not_send_token_to_redirect(monkeypatch):
+    # The logs endpoint answers 302 with a signed blob URL. The follow-up
+    # request must NOT carry the Authorization header, or the token leaks
+    # to the redirect target.
+    import httpx2  # noqa: PLC0415
+    import recording_triage
+
+    calls: list[tuple[str, dict[str, str] | None]] = []
+
+    class FakeResponse:
+        def __init__(self, status: int, text: str = "", location: str = "") -> None:
+            self.status_code = status
+            self.text = text
+            self.headers = {"location": location} if location else {}
+
+        @property
+        def is_redirect(self) -> bool:
+            return self.status_code in (301, 302, 303, 307, 308)
+
+        def raise_for_status(self) -> None:
+            pass
+
+    def fake_get(url: str, headers: dict[str, str] | None = None, follow_redirects: bool = False) -> FakeResponse:
+        calls.append((url, headers))
+        if follow_redirects is False and url.endswith("/logs"):
+            return FakeResponse(302, location="https://blob.example/logs.txt?sig=x")
+        return FakeResponse(200, text="log line one\nlog line two\n")
+
+    monkeypatch.setattr(httpx2, "get", fake_get)
+    text = recording_triage.fetch_job_logs("o/r", "99", "secret-token")
+    assert text == "log line one\nlog line two\n"
+    assert len(calls) == 2
+    first_url, first_headers = calls[0]
+    second_url, second_headers = calls[1]
+    assert first_url == "https://api.github.com/repos/o/r/actions/jobs/99/logs"
+    assert first_headers and first_headers.get("Authorization") == "Bearer secret-token"
+    assert second_url == "https://blob.example/logs.txt?sig=x"
+    assert second_headers is None, "the redirect target must be fetched without auth headers"

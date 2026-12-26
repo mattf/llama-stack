@@ -402,10 +402,30 @@ def _fetch(url: str, token: str) -> str:
 
 
 def fetch_failed_jobs(repo: str, run_id: str, token: str) -> list[tuple[str, str]]:
-    """Return (job_name, logs_download_url) for every failed job of a run."""
+    """Return (job_name, job_id) for every failed job of a run.
+
+    The jobs API carries no logs_url field; each job's log is downloaded
+    separately via fetch_job_logs().
+    """
     url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
     data = json.loads(_fetch(url, token))
-    return [(job["name"], job["logs_url"]) for job in data.get("jobs", []) if job.get("conclusion") == "failure"]
+    return [(job["name"], str(job["id"])) for job in data.get("jobs", []) if job.get("conclusion") == "failure"]
+
+
+def fetch_job_logs(repo: str, job_id: str, token: str) -> str:
+    """Download one job's log text.
+
+    The logs endpoint answers 302 with a signed blob URL; follow it
+    manually and never send the bearer token to the redirect target.
+    """
+    import httpx2  # imported lazily so the pure functions stay importable in bare unit tests
+
+    url = f"https://api.github.com/repos/{repo}/actions/jobs/{job_id}/logs"
+    response = httpx2.get(url, headers={"Authorization": f"Bearer {token}"}, follow_redirects=False)
+    if response.is_redirect:
+        response = httpx2.get(response.headers["location"])
+    response.raise_for_status()
+    return response.text
 
 
 def main() -> int:
@@ -419,8 +439,8 @@ def main() -> int:
 
     failed_jobs = fetch_failed_jobs(repo, run_id, token)
     events: list[MissEvent] = []
-    for job_name, logs_url in failed_jobs:
-        events.extend(parse_miss_events(_fetch(logs_url, token), job_name=job_name))
+    for job_name, job_id in failed_jobs:
+        events.extend(parse_miss_events(fetch_job_logs(repo, job_id, token), job_name=job_name))
 
     existing = existing_recording_hashes(head_root)
     plan = build_plan(events, existing, failed_jobs=[name for name, _ in failed_jobs])
